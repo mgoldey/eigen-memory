@@ -8,9 +8,9 @@ what the model gets wrong and writes itself instructions.
 ```mermaid
 flowchart LR
     A["query"] --> B["frozen LLM<br/>(predict + logprobs)"]
-    B --> C{"surprise?"}
-    C -- no --> D["store success<br/>residual"]
-    C -- yes --> E["store failure<br/>residual"]
+    B --> C{"correct?"}
+    C -- yes --> D["store success<br/>residual"]
+    C -- no --> E["store failure<br/>residual"]
     D & E --> F["spectral trigger<br/>(contrastive PCA +<br/>permutation edge)"]
     F -- "not detected" --> G["wait"]
     F -- "axis detected" --> H["outcome trigger<br/>(e-process +<br/>unseen labels)"]
@@ -33,7 +33,7 @@ experiments, and honest evaluation on a problem with no known solution. It shows
 
 - **Research engineering.** A two-file core (`agent.py` + `memory_kernel.py`, ~1500 lines)
   that implements contrastive PCA over retrieval residuals, permutation-calibrated gating,
-  e-process change detection, and axiom lifecycle management. 68 tests, including an
+  e-process change detection, and axiom lifecycle management. 77 tests, including an
   [executable theory](tests/test_kernel_theory.py) where every mathematical claim runs as
   a test case.
 
@@ -125,6 +125,26 @@ Full experiment ledger: **[docs/NEXT_EXPERIMENT.md](docs/NEXT_EXPERIMENT.md)**.
 
 ---
 
+## Use it with mem0
+
+The kernel also runs as a companion layer to [mem0](https://github.com/mem0ai/mem0).
+mem0 stores facts. Eigen-memory adds rules learned from the agent's mistakes, and it
+stores them as ordinary mem0 memories:
+
+```python
+from mem0 import Memory
+from eigen_memory_agent.mem0_plugin import EigenMemory   # uv sync --extra mem0
+
+eigen = EigenMemory(Memory.from_config({...}), user_id="alice", labels=["BUG", "FEATURE"])
+ctx = eigen.context(ticket)                           # past episodes + live rules
+eigen.record(ticket, prediction=pred, actual=label)   # returns any new axioms
+```
+
+It is limited to label-valued outcomes. Design, scope and roadmap:
+[docs/MEM0_PLUGIN.md](docs/MEM0_PLUGIN.md).
+
+---
+
 ## Run it yourself
 
 **Prerequisites:** Docker, [Ollama](https://ollama.com) (`localhost:11434`),
@@ -177,7 +197,7 @@ simulate.py                     # number-game / TREC experiment
 run_flip_experiment.py          # 4-arm label-flip experiment
 run_shift_experiment.py         # 5-arm Rule-Shift experiment (incl. recency kill arm)
 
-tests/                          # 68 tests, including the executable theory
+tests/                          # 77 tests, including the executable theory
 scripts/analysis/               # gate calibration, guardrails, ablations, plotting
 results/                        # every number in the docs traces to a committed artifact
 docs/                           # theory, task design, prior art, blog post
