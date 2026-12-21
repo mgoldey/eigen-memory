@@ -129,3 +129,29 @@ def test_trigger_latches():
     assert k.outcome_change_detected
     _observe(k, "B", True, 20, rng)      # agent adapts, accuracy recovers
     assert k.outcome_change_detected, "un-fired after the agent recovered"
+
+
+def test_gradual_accuracy_decay_triggers():
+    """The e-process must catch a realistic drop, not only a total collapse.
+
+    Regression: the hit count used to freeze after burn-in while the trial
+    count kept growing, so the null rate p0 decayed toward zero, every success
+    cost the bettor ~b*q0/p0, and a 0.7 -> 0.3 drop was detected on 0/20
+    streams at any horizon. (test_accuracy_collapse_triggers could not see it:
+    sixty straight failures win the bet whatever p0 is.) Measured after the
+    fix: 189/200 streams detected within 120 post-change trials, 0/200 fired
+    before the change.
+    """
+    detected = 0
+    for seed in range(20):
+        k = _kernel()
+        rng = np.random.default_rng(seed + 2000)
+        for i in range(60 + 120):
+            ok = rng.random() < (0.7 if i < 60 else 0.3)
+            k.observe(embedding=rng.standard_normal(8),
+                      residual=rng.standard_normal(8), was_correct=ok,
+                      context_input="x", prediction="A", actual="A")
+            if i == 59:
+                assert not k.outcome_change_detected, "fired before the change"
+        detected += k.outcome_change_detected
+    assert detected >= 15, f"detected only {detected}/20 accuracy drops"

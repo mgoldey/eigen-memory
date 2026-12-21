@@ -187,3 +187,30 @@ def test_llm_failure_rejects_rather_than_storing_unvalidated():
     ok, _, _ = _validate_axiom(
         "RULE: x", recent, _Boom(), model="m", labels=["DEFER", "FILE"])
     assert not ok, "an axiom was accepted despite the validation call failing"
+
+
+def test_kernel_survives_validation_call_failure():
+    """Same failure, through the kernel: reject, log, and do not crash.
+
+    Regression: the kernel formatted the validation accuracy with ``:.2f``, but
+    a failed validation call returns accuracy None, so one transient model
+    error raised TypeError out of learn_batch and killed the run.
+    """
+    from src.eigen_memory_agent.memory_kernel import EigenMemoryKernel
+
+    def chat(messages, max_tokens):
+        if messages[-1]["content"].rstrip().endswith("Answer:"):
+            raise RuntimeError("model unavailable")
+        return "RULE: pending -> FILE"
+
+    conn = NullConn()
+    k = EigenMemoryKernel(conn, chat, model="m", validate_axioms=True,
+                          labels=["DEFER", "FILE"], rng_seed=0)
+    rng = np.random.default_rng(0)
+    for i in range(12):
+        k.observe(embedding=rng.standard_normal(16),
+                  residual=rng.standard_normal(16), was_correct=True,
+                  context_input=f"item-{i}", prediction="DEFER", actual="DEFER")
+    k._crystallize(np.ones(16) / 4.0)   # must not raise
+    assert conn.inserts == 0
+    assert k.validation_history[-1]["accuracy"] is None

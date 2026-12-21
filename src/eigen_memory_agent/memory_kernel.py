@@ -179,6 +179,135 @@ class KernelConfig:
         return cls(**{**defaults, **overrides})
 
 
+# ---------------------------------------------------------------------------
+# Seams: where axioms are stored, and how the kernel talks to an LLM.
+#
+# The kernel used to hold a psycopg2 connection and an OpenAI client directly,
+# with the semantic_core SQL inlined in three methods. Both are now behind
+# small duck-typed interfaces so the same consolidation logic can sit on top
+# of Postgres (the experiments), an in-process list (tests, notebooks), or a
+# host memory system such as mem0 (eigen_memory_agent.mem0_plugin).
+# ---------------------------------------------------------------------------
+
+class SQLAxiomStore:
+    """The original semantic_core table (schema.sql), via a DB-API connection.
+
+    The SQL is byte-for-byte what the kernel ran inline before the store
+    existed, so every committed experiment is reproduced unchanged.
+    """
+
+    def __init__(self, conn):
+        self.conn = conn
+
+    def insert(self, axiom, direction, strength):
+        with self.conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO semantic_core (axiom_content, eigen_vector, strength_score)
+                VALUES (%s, %s, %s)
+                """,
+                (axiom, np.asarray(direction).tolist(), float(strength)),
+            )
+        self.conn.commit()
+        return None  # the experiments never needed the row id back
+
+    def active(self):
+        """(id, axiom_content) for every live (non-retired) axiom."""
+        with self.conn.cursor() as cur:
+            cur.execute("SELECT id, axiom_content FROM semantic_core "
+                        "WHERE NOT COALESCE(retired, FALSE)")
+            return list(cur.fetchall())
+
+    def injectable(self):
+        """(axiom_content, direction) rows eligible for prompt injection."""
+        with self.conn.cursor() as cur:
+            cur.execute(EigenMemoryKernel.axiom_select_sql())
+            return list(cur.fetchall())
+
+    def retire(self, axiom_id):
+        try:
+            with self.conn.cursor() as cur:
+                cur.execute(
+                    "UPDATE semantic_core SET retired = TRUE, "
+                    "retired_at = NOW() WHERE id = %s", (axiom_id,))
+            self.conn.commit()
+        except Exception:
+            try:
+                self.conn.rollback()
+            except Exception:
+                pass
+            raise
+
+    def rollback(self):
+        try:
+            self.conn.rollback()
+        except Exception:
+            pass
+
+
+class InMemoryAxiomStore:
+    """Process-local axiom store. Retired axioms are kept, flagged, not deleted."""
+
+    def __init__(self):
+        self.rows = []  # dicts: id, axiom, direction, strength, retired
+
+    def insert(self, axiom, direction, strength):
+        axiom_id = len(self.rows)
+        self.rows.append({"id": axiom_id, "axiom": axiom,
+                          "direction": np.asarray(direction, dtype=float),
+                          "strength": float(strength), "retired": False})
+        return axiom_id
+
+    def active(self):
+        return [(r["id"], r["axiom"]) for r in self.rows if not r["retired"]]
+
+    def injectable(self):
+        return [(r["axiom"], r["direction"]) for r in self.rows if not r["retired"]]
+
+    def retire(self, axiom_id):
+        self.rows[axiom_id]["retired"] = True
+
+    def rollback(self):
+        pass
+
+
+def as_axiom_store(obj):
+    """Accept an axiom store, or a DB-API connection (wrapped in SQLAxiomStore)."""
+    if obj is None:
+        return InMemoryAxiomStore()
+    if all(hasattr(obj, m) for m in ("insert", "active", "injectable", "retire")):
+        return obj
+    return SQLAxiomStore(obj)
+
+
+def as_chat(client, model, extra_body=None):
+    """Normalize an LLM handle to ``chat(messages, max_tokens) -> str``.
+
+    Accepts an OpenAI-compatible client (anything exposing
+    ``client.chat.completions.create``) or a plain callable with that
+    signature. The OpenAI path passes exactly the arguments the kernel always
+    used (temperature 0, seed 0), so experiment behaviour is unchanged.
+    """
+    if client is not None and hasattr(client, "chat"):
+        def chat(messages, max_tokens):
+            resp = client.chat.completions.create(
+                model=model, messages=messages, temperature=0.0, seed=0,
+                max_tokens=max_tokens, extra_body=extra_body,
+            )
+            return resp.choices[0].message.content
+        return chat
+    if callable(client):
+        return client
+    if client is None:
+        # Detection-only use (tests, offline replays) never calls the LLM.
+        # Fail at call time, where the kernel's error handling already lives.
+        def no_llm(messages, max_tokens):
+            raise RuntimeError("EigenMemoryKernel has no LLM client")
+        return no_llm
+    raise TypeError("client must be an OpenAI-compatible client or a "
+                    "callable chat(messages, max_tokens) -> str")
+
+
 def _unit(v):
     n = np.linalg.norm(v)
     return v / n if n > 0 else v
@@ -332,11 +461,14 @@ def _validate_axiom(axiom, recent, client, model, labels, window=VALIDATION_WIND
     behaviour this exists to prevent.
     """
     return _validate_axiom_core(
-        axiom, recent, client, model, labels, window, min_items, extra_body)
+        axiom, recent, as_chat(client, model, extra_body), labels, window, min_items)
 
 
-def _validate_axiom_core(axiom, recent, client, model, labels, window, min_items, extra_body):
-    """Shared implementation for both the free function and the method."""
+def _validate_axiom_core(axiom, recent, chat, labels, window, min_items):
+    """Shared implementation for both the free function and the method.
+
+    ``chat`` is a ``chat(messages, max_tokens) -> str`` callable (see as_chat).
+    """
     tail = recent[-window:]
     if len(tail) < min_items:
         return False, 0.0, 0.0
@@ -353,12 +485,8 @@ def _validate_axiom_core(axiom, recent, client, model, labels, window, min_items
             f"{', '.join(labels)} and nothing else.\n\nInput: {r['input']}\nAnswer:"
         )
         try:
-            resp = client.chat.completions.create(
-                model=model,
-                messages=[{"role": "user", "content": prompt}],
-                temperature=0.0, seed=0, max_tokens=8, extra_body=extra_body,
-            )
-            pred = parse_prediction(resp.choices[0].message.content, labels)[0]
+            content = chat([{"role": "user", "content": prompt}], 8)
+            pred = parse_prediction(content, labels)[0]
         except Exception as e:
             print(f"[EIGEN] axiom validation call failed: {e}; rejecting")
             return False, None, baseline
@@ -420,6 +548,11 @@ class EigenMemoryKernel:
         Both forms are supported: ``EigenMemoryKernel(conn, client, config=cfg)``
         and the original keyword form for backward compatibility with experiment
         scripts and tests.
+
+        ``db_conn`` may be a DB-API connection (the semantic_core table), any
+        axiom store (see SQLAxiomStore / InMemoryAxiomStore), or None for an
+        in-memory store. ``openai_client`` may be an OpenAI-compatible client or
+        a ``chat(messages, max_tokens) -> str`` callable.
         """
         if config is None:
             config = KernelConfig(**kwargs)
@@ -428,7 +561,9 @@ class EigenMemoryKernel:
 
         self.config = config
         self.conn = db_conn
+        self.store = as_axiom_store(db_conn)
         self.client = openai_client
+        self._chat = as_chat(openai_client, config.model, config.extra_body)
         self.model = config.model
         self.min_fail_residuals = config.min_fail_residuals
         self.min_succ_residuals = config.min_succ_residuals
@@ -505,6 +640,8 @@ class EigenMemoryKernel:
         # and then forbid the right one on the same structure.
         self.axiom_directions = {}
         self.spectrum_history = []
+        # Axioms stored since the caller last drained this list (plugin hook).
+        self.new_axioms = []
 
     # ------------------------------------------------------------------ ingest
 
@@ -699,8 +836,8 @@ class EigenMemoryKernel:
         labels = self.labels or sorted(
             {r["actual"] for r in self.recent_trials if r.get("actual")})
         return _validate_axiom_core(
-            axiom_text, self.recent_trials, self.client, self.model, labels,
-            VALIDATION_WINDOW, VALIDATION_MIN_ITEMS, self.extra_body)
+            axiom_text, self.recent_trials, self._chat, labels,
+            VALIDATION_WINDOW, VALIDATION_MIN_ITEMS)
 
     # ----------------------------------------------------------- crystallization
 
@@ -778,10 +915,18 @@ class EigenMemoryKernel:
         # skips observe() when a trial has no retrieval neighbour (empty buffer
         # early on), so on seed 42 kernel trial 91 is stream trial 100. Read
         # outcome_change_at as "after N observed trials", not as a stream index.
+        # p0 for THIS trial's bet comes from the trials before it (a predictable
+        # estimate), and the hit count advances on EVERY observed trial. It used
+        # to advance only during burn-in while n kept growing, so p0 decayed
+        # like burn_in_hits / n: the success penalty b*q0/p0 exploded, the
+        # log-wealth ran to -inf, and the accuracy-decay path could essentially
+        # never fire (0/20 streams for a 0.7 -> 0.3 drop at any horizon). The
+        # unseen-label tripwire was doing all of the detection.
+        prev_hits, prev_n = self._outcome_hits, self._outcome_n
         self._outcome_n += 1
+        self._outcome_hits += bool(was_correct)
         if self._outcome_n <= OUTCOME_BURN_IN:
             self._outcome_seen_labels.add(actual)
-            self._outcome_hits += bool(was_correct)
             return
         if self.outcome_change_detected:
             # Already fired and already crystallized: re-arm so a SECOND change
@@ -818,7 +963,7 @@ class EigenMemoryKernel:
         # easily observe 80%, making the success penalty permanently too weak and
         # producing a 14% false-fire rate on stationary noise. The running mean
         # converges to the true rate and keeps the bet calibrated.
-        p0 = min(max(self._outcome_hits / self._outcome_n, 1e-3), 0.99)
+        p0 = min(max(prev_hits / prev_n, 1e-3), 0.99)
         q0 = 1.0 - p0
         factor = (1.0 + OUTCOME_BET) if not was_correct else (
             1.0 - OUTCOME_BET * q0 / p0)
@@ -863,10 +1008,7 @@ class EigenMemoryKernel:
             return []
 
         try:
-            with self.conn.cursor() as cur:
-                cur.execute("SELECT id, axiom_content FROM semantic_core "
-                            "WHERE NOT COALESCE(retired, FALSE)")
-                rows = cur.fetchall()
+            rows = self.store.active()
         except Exception as e:
             print(f"[EIGEN] axiom re-validation SELECT failed: {e}")
             return []
@@ -879,17 +1021,9 @@ class EigenMemoryKernel:
             if ok or acc is None or acc >= base:
                 continue
             try:
-                with self.conn.cursor() as cur:
-                    cur.execute(
-                        "UPDATE semantic_core SET retired = TRUE, "
-                        "retired_at = NOW() WHERE id = %s", (axiom_id,))
-                self.conn.commit()
+                self.store.retire(axiom_id)
             except Exception as e:
                 print(f"[EIGEN] retiring axiom {axiom_id} failed: {e}")
-                try:
-                    self.conn.rollback()
-                except Exception:
-                    pass
                 continue
             retired.append(axiom_id)
             # Release the axis so the CORRECTED rule for this same failure
@@ -921,34 +1055,18 @@ class EigenMemoryKernel:
         )
 
         try:
-            response = self.client.chat.completions.create(
-                model=self.model,
-                messages=[{"role": "user", "content": prompt}],
-                temperature=0.0,
-                seed=0,
-                max_tokens=400,
-                extra_body=self.extra_body,
-            )
-            raw = response.choices[0].message.content or ""
+            raw = self._chat([{"role": "user", "content": prompt}], 400) or ""
             if "RULE:" not in raw:
                 # The whole budget went into the <thought> block (seed-42 shift
                 # pilot: a 1.4k-char truncated CoT was stored and injected —
                 # the truncation cousin of the original full-CoT-axiom bug).
                 # One follow-up asking for the final line alone.
-                response = self.client.chat.completions.create(
-                    model=self.model,
-                    messages=[
-                        {"role": "user", "content": prompt},
-                        {"role": "assistant", "content": raw},
-                        {"role": "user", "content": "Now give ONLY your final "
-                         "line, in the exact form 'RULE: ...' — no other text."},
-                    ],
-                    temperature=0.0,
-                    seed=0,
-                    max_tokens=120,
-                    extra_body=self.extra_body,
-                )
-                raw = response.choices[0].message.content or ""
+                raw = self._chat([
+                    {"role": "user", "content": prompt},
+                    {"role": "assistant", "content": raw},
+                    {"role": "user", "content": "Now give ONLY your final "
+                     "line, in the exact form 'RULE: ...' — no other text."},
+                ], 120) or ""
         except Exception as e:
             print(f"[EIGEN] crystallization LLM call failed: {e}")
             return
@@ -975,7 +1093,9 @@ class EigenMemoryKernel:
             ok, acc, base = self._validate_axiom_impl(axiom)
             self.validation_history.append(
                 {"axiom": axiom, "accuracy": acc, "baseline": base, "accepted": ok})
-            print(f"[EIGEN] axiom validation: {acc:.2f} vs baseline {base:.2f} "
+            # acc is None when the validation call itself failed.
+            acc_s = "n/a" if acc is None else f"{acc:.2f}"
+            print(f"[EIGEN] axiom validation: {acc_s} vs baseline {base:.2f} "
                   f"-> {'ACCEPT' if ok else 'REJECT'}")
             if not ok:
                 # Leave the axis UNCONSUMED: the direction may be real and simply
@@ -985,27 +1105,22 @@ class EigenMemoryKernel:
                 return
 
         try:
-            with self.conn.cursor() as cur:
-                cur.execute(
-                    """
-                    INSERT INTO semantic_core (axiom_content, eigen_vector, strength_score)
-                    VALUES (%s, %s, %s)
-                    """,
-                    (axiom, v_full.tolist(), float(strength)),
-                )
-            self.conn.commit()
+            axiom_id = self.store.insert(axiom, v_full, strength)
         except Exception as e:
-            # Roll back so the connection is not left in an aborted-transaction
+            # Roll back so a SQL connection is not left in an aborted-transaction
             # state that would poison every later DB call on it. The axis stays
             # unconsumed, so crystallization retries at the next check.
-            self.conn.rollback()
+            if hasattr(self.store, "rollback"):
+                self.store.rollback()
             print(f"[EIGEN] axiom store failed: {e}")
             return
 
         self.consumed_directions.append(v_full)
         # Remember which axis this axiom claimed, so retiring it can release the
-        # axis for a corrected rule on the same failure structure.
-        self.axiom_directions[axiom] = v_full
+        # axis for a corrected rule on the same failure structure. Keyed by id
+        # when the store returns one (two axioms can share text), else by text.
+        self.axiom_directions[axiom if axiom_id is None else axiom_id] = v_full
+        self.new_axioms.append(axiom)
         print(f"[AXIOM+] {axiom[:80].strip()}...")
 
     # ------------------------------------------------------------- inference use
@@ -1032,3 +1147,8 @@ class EigenMemoryKernel:
             scored.append((abs(float(centered @ v)), content))
         scored.sort(key=lambda t: t[0], reverse=True)
         return scored
+
+    def select_axioms(self, query_embedding, top_k=2):
+        """Live axioms most relevant to a query, from whatever store is attached."""
+        return [content for _, content in
+                self.score_axioms(query_embedding, self.store.injectable())[:top_k]]
